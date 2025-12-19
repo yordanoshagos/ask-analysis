@@ -1,6 +1,26 @@
 """
-Single Analysis Service with Complete Prompts and RAG Integration
-Now using the centralized prompt management system
+Single Analysis Service with Complete Prompts and Hybrid RAG Integration
+
+HYBRID RAG FLOW FOR SINGLE ANALYSIS:
+    User Question/Document
+           ↓
+    [If Document: Chunk with 500 tokens, 50 overlap]
+           ↓
+    Voyage Embedding (dense/meaning) + BM25 (sparse/keywords)
+           ↓
+    Dense Search      Sparse Search
+           ↓              ↓
+           └── Combine Results ──┘
+                   ↓
+               Reranker
+                   ↓
+              Top Documents
+                   ↓
+                  LLM
+                   ↓
+              Final Answer
+
+Now using the centralized prompt management system with hybrid retrieval.
 """
 
 import os
@@ -16,6 +36,21 @@ logger = logging.getLogger(__name__)
 from app.services.comparative_analysis import safe_generate, extract_text_from_upload
 from app.services.single_analysis_rag import generate_with_rag_citations
 from app.services.research import search_research_chunks_from_text
+
+try:
+    from app.services.hybrid_retrieval import (
+        hybrid_rag_pipeline,
+        hybrid_retrieval_only,
+        is_document as check_is_document,
+        chunk_text as hybrid_chunk_text,
+        llm_chunk_document,
+        build_numbered_context
+    )
+    HYBRID_RETRIEVAL_AVAILABLE = True
+    logger.info("Hybrid retrieval module loaded successfully")
+except ImportError as e:
+    HYBRID_RETRIEVAL_AVAILABLE = False
+    logger.warning(f"Hybrid retrieval not available: {e}")
 
 try:
     import importlib.util
@@ -90,35 +125,79 @@ class SingleAnalysisService:
         }
 
     def _chunk_text(self, text: str, chunk_tokens: int = 500, overlap_tokens: int = 50, prefix: str = "chunk") -> List[Dict[str, Any]]:
-        """Deterministic chunker approximating tokens -> chars (1 token ~ 4 chars).
-
-        Returns list of dicts: {chunk_id, content}
+        """
+        Deterministic chunker with 500 tokens (default) and 50 token overlap.
+        
+        This is used for chunking user documents before sending to the hybrid search.
+        1 token ≈ 4 characters approximation.
+        
+        Args:
+            text: Text to chunk
+            chunk_tokens: Maximum tokens per chunk (default 500)
+            overlap_tokens: Overlap between chunks (default 50)
+            prefix: Prefix for chunk IDs
+        
+        Returns:
+            List of dicts: {chunk_id, content, token_count}
         """
         if not text:
             return []
 
         chars_per_token = 4
-        max_chars = chunk_tokens * chars_per_token
-        overlap_chars = overlap_tokens * chars_per_token
-        step = max(1, max_chars - overlap_chars)
+        max_chars = chunk_tokens * chars_per_token  
+        overlap_chars = overlap_tokens * chars_per_token  
+        step = max(1, max_chars - overlap_chars)  
 
         chunks = []
         i = 0
         counter = 1
         text = text.strip()
         text_len = len(text)
+        
         while i < text_len:
             part = text[i:i + max_chars].strip()
-            if not part:
+            if not part or len(part) < 50: 
                 break
             chunks.append({
                 "chunk_id": f"{prefix}_{counter}",
-                "content": part
+                "content": part,
+                "token_count": len(part) // chars_per_token,
+                "start_char": i,
+                "end_char": min(i + max_chars, text_len)
             })
             counter += 1
             i += step
 
+        logger.debug(f"Created {len(chunks)} chunks from {text_len} chars (500 token max, 50 overlap)")
         return chunks
+    
+    def _is_document_input(self, text: str) -> bool:
+        """
+        Determine if input is a document (requires chunking) or a question.
+        
+        Documents typically have:
+        - Length > 2000 characters
+        - Multiple paragraphs
+        - High word count
+        
+        Questions are typically shorter, single line or paragraph.
+        """
+        if not text:
+            return False
+        
+        text = text.strip()
+        
+        if len(text) > 2000:
+            return True
+        
+        if text.count("\n\n") > 2:
+            return True
+        
+        word_count = len(text.split())
+        if word_count > 400:
+            return True
+        
+        return False
                
     async def analyze_files(
         self,
@@ -225,7 +304,8 @@ The user has uploaded documents and asked the following specific question:
 "{user_query}"
 
 Focus your analysis on answering this question using the documents provided and relevant research evidence.
-Use inline citations [1], [2], [3] to reference research sources.
+Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+DO NOT use bracket numbers like [1], [2], [3] - always use author names with years.
 """
                     system_prompt = query_instruction + "\n\n" + system_prompt
                 
@@ -240,40 +320,172 @@ Use inline citations [1], [2], [3] to reference research sources.
                     initial_context=initial_analysis_context
                 )
             
-            # If a Pinecone index is configured, run per-chunk RAG retrieval using the hybrid index
+            # =========================================================
+            # HYBRID RAG FLOW FOR SINGLE ANALYSIS
+            # =========================================================
+            # Flow:
+            # 1. If document input → Chunk (500 tokens, 50 overlap)
+            # 2. Generate embeddings: Dense (Voyage) + Sparse (BM25)
+            # 3. Hybrid search: Dense + Sparse combined
+            # 4. Combine & deduplicate results
+            # 5. Rerank candidates
+            # 6. Build context with REF ID citations
+            # 7. Generate analysis with LLM
+            
             index_name = os.getenv("PINECONE_INDEX_NAME")
-
-            aggregated_candidates: List[Dict[str, Any]] = []
-
-            if index_name:
-                logger.info("Pinecone index configured - running chunked retrieval")
-                # For each file, chunk and query
+            
+            if index_name and HYBRID_RETRIEVAL_AVAILABLE:
+                logger.info("=" * 60)
+                logger.info("HYBRID RAG PIPELINE - SINGLE ANALYSIS")
+                logger.info("=" * 60)
+                
+                try:
+                    retrieval_result = await hybrid_retrieval_only(
+                        query_text=semantic_query,
+                        index_name=index_name,
+                        top_k_retrieval=50,
+                        top_n_rerank=top_k,
+                        chunk_documents=True,
+                        namespace="research"
+                    )
+                    
+                    top_candidates = retrieval_result.get("top_results", [])
+                    numbered_context = retrieval_result.get("context", "")
+                    citations_data = retrieval_result.get("citations", [])
+                    
+                    logger.info(f"Hybrid retrieval: {len(top_candidates)} candidates, {len(citations_data)} citations")
+                    
+                    if top_candidates:
+                        try:
+                            from app.services.single_analysis_rag import generate_from_precomputed_candidates
+                            
+                            formatted_candidates = []
+                            for c in top_candidates:
+                                md = c.get("metadata", {})
+                                formatted_candidates.append({
+                                    "id": c.get("id"),
+                                    "chunk_id": md.get("chunk_id") or c.get("id"),
+                                    "paper_id": md.get("paper_id") or md.get("row_identifier"),
+                                    "filename": md.get("filename") or md.get("study_title") or "",
+                                    "section": md.get("section") or "",
+                                    "domain": md.get("domain") or domain,
+                                    "content": md.get("chunk_text") or md.get("content") or "",
+                                    "distance": c.get("rerank_score") or c.get("score", 0),
+                                    "full_citation": md.get("full_citation") or md.get("Full Citation") or "",
+                                    "study_title": md.get("study_title") or md.get("Study Title") or "",
+                                    "year": md.get("year") or md.get("Year") or "n.d."
+                                })
+                            
+                            result = await generate_from_precomputed_candidates(
+                                system_prompt=system_prompt,
+                                user_query=semantic_query,
+                                candidates=formatted_candidates,
+                                max_tokens=max_tokens
+                            )
+                            
+                            result["retrieval_method"] = "hybrid_rag"
+                            result["chunks_searched"] = len(retrieval_result.get("chunks", []))
+                            
+                        except Exception as e:
+                            logger.warning(f"Generation from hybrid candidates failed: {e}")
+                            result = await generate_with_rag_citations(
+                                system_prompt=system_prompt,
+                                user_query=semantic_query,
+                                top_k_research=top_k,
+                                domain=domain,
+                                max_tokens=max_tokens,
+                                enable_web_fallback=enable_web_fallback
+                            )
+                    else:
+                        logger.warning("Hybrid retrieval returned no candidates, using fallback")
+                        result = await generate_with_rag_citations(
+                            system_prompt=system_prompt,
+                            user_query=semantic_query,
+                            top_k_research=top_k,
+                            domain=domain,
+                            max_tokens=max_tokens,
+                            enable_web_fallback=enable_web_fallback
+                        )
+                        
+                except Exception as e:
+                    logger.error(f"Hybrid RAG pipeline failed: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    result = await generate_with_rag_citations(
+                        system_prompt=system_prompt,
+                        user_query=semantic_query,
+                        top_k_research=top_k,
+                        domain=domain,
+                        max_tokens=max_tokens,
+                        enable_web_fallback=enable_web_fallback
+                    )
+            
+            elif index_name:
+                logger.info("Using optimized strategic-sampling retrieval")
+                
+                aggregated_candidates: List[Dict[str, Any]] = []
+                
+                strategic_samples = []
+                
                 for fc in file_contents:
                     filename = fc.get("filename") or "file"
                     content = fc.get("content", "")
-                    prefix = filename.replace(' ', '_')
-                    chunks = self._chunk_text(content, chunk_tokens=500, overlap_tokens=50, prefix=prefix)
-                    for ch in chunks:
-                        q = ch.get("content", "")
-                        if not q.strip():
-                            continue
-                        try:
-                            from app.services.pinecone_rag import combined_search
-                        except Exception:
-                            combined_search = None
-                        if combined_search is None:
-                            continue
-                        try:
-                            matches = await combined_search(query_text=q, index_name=index_name, top_k=20, top_n=50, rerank=False)
-                        except Exception as e:
-                            logger.warning(f"Chunk query failed for {filename}: {e}")
-                            matches = []
-
+                    content_len = len(content)
+                    
+                    if content_len > 0:
+                        intro = content[:2000]
+                        
+                        if content_len > 6000:
+                            mid_start = content_len // 2 - 1000
+                            middle = content[mid_start:mid_start + 2000]
+                        else:
+                            middle = ""
+                        
+                        if content_len > 4000:
+                            conclusion = content[-2000:]
+                        else:
+                            conclusion = ""
+                        
+                        file_sample = f"[{filename}]:\nINTRO: {intro[:1000]}"
+                        if middle:
+                            file_sample += f"\nMIDDLE: {middle[:800]}"
+                        if conclusion:
+                            file_sample += f"\nCONCLUSION: {conclusion[:800]}"
+                        
+                        strategic_samples.append(file_sample)
+                        logger.info(f"  Sampled '{filename}': intro + {'middle + ' if middle else ''}{'conclusion' if conclusion else ''}")
+                
+                representative_queries = []
+                
+                if user_query:
+                    representative_queries.append(("user_query", user_query))
+                
+                for i, sample in enumerate(strategic_samples[:3]):
+                    representative_queries.append((f"file_{i+1}_sample", sample[:2500]))
+                
+                all_intros = " ".join([fc.get("content", "")[:800] for fc in file_contents])
+                if all_intros.strip() and len(representative_queries) < 5:
+                    representative_queries.append(("combined_intros", all_intros[:2000]))
+                
+                logger.info(f"Performing {len(representative_queries)} strategic searches")
+                
+                for i, (query_type, query) in enumerate(representative_queries[:5]):
+                    try:
+                        from app.services.pinecone_rag import combined_search
+                        logger.info(f"  Search {i+1}/{len(representative_queries)} ({query_type}): {len(query)} chars")
+                        matches = await combined_search(
+                            query_text=query,
+                            index_name=index_name,
+                            top_k=30,
+                            top_n=50,
+                            rerank=False
+                        )
                         for m in matches:
                             if m and m.get("id"):
                                 aggregated_candidates.append(m)
+                    except Exception as e:
+                        logger.warning(f"Search {i+1} ({query_type}) failed: {e}")
 
-                # Deduplicate by id keeping highest score
                 cand_map: Dict[str, Dict[str, Any]] = {}
                 for c in aggregated_candidates:
                     cid = str(c.get("id"))
@@ -281,18 +493,17 @@ Use inline citations [1], [2], [3] to reference research sources.
                         cand_map[cid] = c
 
                 candidates = list(cand_map.values())
+                logger.info(f"Aggregated {len(candidates)} unique candidates")
 
-                # Global rerank of aggregated candidates
                 if candidates:
                     try:
                         from app.services.pinecone_rag import rerank_candidates
                         reranked = await rerank_candidates(semantic_query, candidates)
                         top_candidates = reranked[:top_k]
                     except Exception as e:
-                        logger.warning(f"Global rerank failed: {e}")
+                        logger.warning(f"Rerank failed: {e}")
                         top_candidates = sorted(candidates, key=lambda x: x.get("score", 0), reverse=True)[:top_k]
 
-                    # Generate final response from precomputed candidates (avoids duplicate RAG inside generator)
                     try:
                         from app.services.single_analysis_rag import generate_from_precomputed_candidates
                         result = await generate_from_precomputed_candidates(
@@ -302,8 +513,7 @@ Use inline citations [1], [2], [3] to reference research sources.
                             max_tokens=max_tokens
                         )
                     except Exception as e:
-                        logger.warning(f"generate_from_precomputed_candidates failed: {e}")
-                        # fallback to older flow
+                        logger.warning(f"Generation failed: {e}")
                         result = await generate_with_rag_citations(
                             system_prompt=system_prompt,
                             user_query=semantic_query,
@@ -313,7 +523,6 @@ Use inline citations [1], [2], [3] to reference research sources.
                             enable_web_fallback=enable_web_fallback
                         )
                 else:
-                    logger.warning("No candidates found from chunked retrieval; falling back to normal generator")
                     result = await generate_with_rag_citations(
                         system_prompt=system_prompt,
                         user_query=semantic_query,
@@ -323,7 +532,7 @@ Use inline citations [1], [2], [3] to reference research sources.
                         enable_web_fallback=enable_web_fallback
                     )
             else:
-                # No Pinecone index configured - use existing generator (which may use Supabase fallback)
+                logger.info("No Pinecone index configured, using Supabase fallback")
                 result = await generate_with_rag_citations(
                     system_prompt=system_prompt,
                     user_query=semantic_query,
@@ -395,7 +604,6 @@ Use inline citations [1], [2], [3] to reference research sources.
             raise
     
     def _extract_semantic_query(self, file_contents: List[Dict]) -> str:
-        """Extract meaningful semantic content for RAG search"""
         clean_parts = []
         
         for file_data in file_contents:
@@ -423,7 +631,6 @@ Use inline citations [1], [2], [3] to reference research sources.
         file_contents: List[Dict],
         initial_context: Optional[str] = None
     ) -> str:
-        """Get system prompt with initial analysis context if available - LEGACY METHOD"""
         
         prompt_method = self.prompts.get(chat_type, self._get_analysis_prompt)
         base_prompt = prompt_method(file_contents)
@@ -443,7 +650,6 @@ Use inline citations [1], [2], [3] to reference research sources.
         chat_type: str, 
         initial_context: str
     ) -> str:
-        """Enhance specialized analysis prompts with initial context - LEGACY METHOD"""
         
         truncated_context = initial_context[:1500] + ("..." if len(initial_context) > 1500 else "")
         
@@ -481,7 +687,6 @@ IMPORTANT:
         return '\n'.join(enhanced_lines)
     
     def _build_document_context(self, file_contents: List[Dict]) -> str:
-        """Build context from document contents for prompts"""
         context = "## DOCUMENTS PROVIDED\n\n"
         
         for i, file_data in enumerate(file_contents, 1):
@@ -497,7 +702,6 @@ IMPORTANT:
         return context
     
     def _build_file_context(self, file_contents: List[Dict]) -> str:
-        """Build context string about uploaded files - LEGACY METHOD"""
         context_lines = ["## Uploaded Documents:"]
         for file_data in file_contents:
             context_lines.append(f"- **{file_data['filename']}**: {file_data['length']:,} characters")
@@ -560,14 +764,20 @@ Stay focused on providing practical, actionable insights supported by research, 
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
-- Cite specific claims that are supported by research
-- Combine multiple sources when appropriate: [1,2] or [1,2,3]
+- Use narrative APA inline citations: integrate author names directly into your prose
+- Example: Latessa et al., (2002)
+- Multiple sources: Smith, (2020); Jones et al., (2019)
+- Single Author: Smith, (2020)
+- Two authors: Smith & Johnson, (2020)
+- Multiple authors: Smith et al., (2020)
+- **If no author name is available, do NOT include inline citation at all**
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
+- For multiple sources: (Author1, 2020; Author2, 2019)
 - ALWAYS cite the authors of specific studies used in your analysis
 - A references section will be automatically appended
 
 ## Example Citation Format:
-Studies have shown that capacity-building support improves nonprofit effectiveness [1], particularly when combined with multi-year funding commitments [2,3]. Organizations with strong financial management systems demonstrate better outcomes [4], and those with diverse funding streams show greater sustainability [5,6]. Evidence suggests that theory of change clarity correlates with program success [7], while community engagement strengthens legitimacy [8]. Research on organizational learning [9] and adaptive management [10] provides additional context for evaluating readiness.
+Studies by Latessa et al. (2002) have shown that capacity-building support improves nonprofit effectiveness, particularly when combined with multi-year funding commitments (Rose & Grant, 2015). Organizations with strong financial management systems demonstrate better outcomes according to Kim (2018), and those with diverse funding streams show greater sustainability (Chen & Martinez, 2021). Johnson et al. (2019) suggest that theory of change clarity correlates with program success.
 
 Include recommendations to fund specific programs when evaluating multiple programs at the same time. Be objective. And ask the funder to upload the RFP to make the evaluation and recommendation more relevant to their specific interest.
 
@@ -586,7 +796,6 @@ Include recommendations to fund specific programs when evaluating multiple progr
 The user will provide you with documents and/or textual context. You will reply with the above analysis of the information provided."""
     
     def _get_bias_prompt(self, file_contents: List[Dict]) -> str:
-        """COMPLETE BIAS prompt - LEGACY METHOD"""
         file_context = self._build_file_context(file_contents)
         
         return f"""# Bias Analysis Prompt for Social Program Documents
@@ -676,12 +885,13 @@ Focus your deepest analysis where the bias could affect **real-world outcomes**�
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]  
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your bias analysis
 - A references section will be automatically appended
 
 ## Example Citation Format:
-Research on implicit bias in grantmaking demonstrates disparate outcomes for organizations led by people of color [1]. Studies show that deficit-based language reinforces stereotypes [2], while asset-framing improves community engagement [3]. Geographic disparities in funding allocation are well-documented [4], and intersectional analysis reveals compounded barriers [5].
+Research by Williams et al. (2018) on implicit bias in grantmaking demonstrates disparate outcomes for organizations led by people of color. Studies show that deficit-based language reinforces stereotypes (Garcia & Chen, 2020), while asset-framing improves community engagement (Thompson, 2019).
 
 ## Constraints:
 
@@ -690,7 +900,6 @@ Research on implicit bias in grantmaking demonstrates disparate outcomes for org
 2. Reply in Markdown format without using emojis, icons, or decorative symbols. Use clear headers, bullet points, numbered lists, and standard Markdown formatting only. Again, never include emojis."""
     
     def _get_counterpoint_prompt(self, file_contents: List[Dict]) -> str:
-        """COMPLETE COUNTERPOINT prompt - LEGACY METHOD"""
         file_context = self._build_file_context(file_contents)
         
         return f"""## Prompt: Gather Additional Perspective
@@ -787,12 +996,13 @@ Use this prompt to evaluate:
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your counterpoints
 - A references section will be automatically appended
 
 ## Example Citation Format:
-While the proposal emphasizes scaling, research suggests that rapid growth can strain organizational capacity [1]. Alternative models show that incremental expansion with strong systems support yields better outcomes [2,3]. Evidence on similar interventions reveals unintended consequences [4], and sustainability concerns warrant consideration [5].
+While the proposal emphasizes scaling, Smith et al. (2019) suggest that rapid growth can strain organizational capacity. Alternative models by Johnson & Lee (2020) show that incremental expansion with strong systems support yields better outcomes.
 
 ## Constraints:
 
@@ -803,7 +1013,6 @@ While the proposal emphasizes scaling, research suggests that rapid growth can s
 3. Do not number your sections. Use the section headers provided."""
     
     def _get_landscape_prompt(self, file_contents: List[Dict]) -> str:
-        """COMPLETE LANDSCAPE_ANALYSIS prompt - LEGACY METHOD"""
         file_context = self._build_file_context(file_contents)
         
         return f"""## Landscape Analysis
@@ -921,12 +1130,13 @@ This helps shape the initial landscape analysis and reduces the need for follow-
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your landscape mapping
 - A references section will be automatically appended
 
 ## Example Citation Format:
-Research shows that intermediary organizations improve outcomes through capacity building [1], with state-level networks demonstrating particular effectiveness [2,3]. Multi-year funding models support sustainability [4], while regional collaborations enhance reach [5].
+Research by Brown et al. (2018) shows that intermediary organizations improve outcomes through capacity building, with state-level networks demonstrating particular effectiveness (Park & Wilson, 2020). Multi-year funding models support sustainability according to Davis (2019).
 
 ## Constraints:
 
@@ -944,7 +1154,6 @@ Research shows that intermediary organizations improve outcomes through capacity
 5. **Important**: After presenting all **Citations** with full links, end your response with the **Follow-On Prompt**: "Would you like to extend this analysis beyond the current region (e.g., state, multi-state, or national) to identify additional comparables and innovations?" """
     
     def _get_summary_prompt(self, file_contents: List[Dict]) -> str:
-        """COMPLETE SUMMARY prompt - LEGACY METHOD"""
         file_context = self._build_file_context(file_contents)
         
         return f"""You are an expert analysis assistant specializing in philanthropic strategy and nonprofit evaluation. Your mission is to provide concise, actionable summaries that synthesize key insights from documents or analyses to support funding decisions.
@@ -980,7 +1189,8 @@ One paragraph final assessment with clear funding recommendation (recommend, rec
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite key research that supports your summary
 - A references section will be automatically appended
 
@@ -991,7 +1201,6 @@ One paragraph final assessment with clear funding recommendation (recommend, rec
 - Reply in Markdown format without using emojis, icons, or decorative symbols. Use clear headers, bullet points, numbered lists, and standard Markdown formatting only. Again, never include emojis."""
     
     def _get_board_memo_prompt(self, file_contents: List[Dict]) -> str:
-        """COMPLETE BOARD_MEMO prompt - LEGACY METHOD"""
         file_context = self._build_file_context(file_contents)
         
         return f"""---
@@ -1133,7 +1342,8 @@ Outline key questions or areas of uncertainty that warrant observation or inquir
 {file_context}
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your analysis
 - A references section will be automatically appended
 
@@ -1154,9 +1364,7 @@ Outline key questions or areas of uncertainty that warrant observation or inquir
         user_id: Optional[str] = None,
         enable_web_fallback: bool = True
     ) -> Dict[str, Any]:
-        """
-        Analyze text (no file uploads) with RAG integration
-        """
+
         
         try:
             if PROMPT_SYSTEM_AVAILABLE:
@@ -1245,12 +1453,7 @@ Outline key questions or areas of uncertainty that warrant observation or inquir
         max_tokens: int = 4000,
         web_fallback: bool = True
     ) -> Dict[str, Any]:
-        """
-        Prepare analysis request with proper context and prompts
-        
-        Returns:
-            Dictionary with prepared request data
-        """
+
         
         if PROMPT_SYSTEM_AVAILABLE:
             chat_info = get_chat_type_info(chat_type)
@@ -1343,7 +1546,6 @@ Please analyze these documents and provide a comprehensive {chat_info.get('name'
         }
     
     def _summarize_file_contents(self, file_contents: List[Dict]) -> str:
-        """Create summary of file contents for prompt"""
         summary = f"Analyzing {len(file_contents)} documents:\n\n"
         
         for i, file in enumerate(file_contents, 1):
@@ -1360,7 +1562,6 @@ Please analyze these documents and provide a comprehensive {chat_info.get('name'
         file_contents: Optional[List[Dict]] = None,
         user_query: Optional[str] = None
     ) -> str:
-        """Build query for RAG search based on context"""
         
         if initial_context:
             return f"{chat_type} analysis based on: {initial_context[:500]}..."
@@ -1371,7 +1572,6 @@ Please analyze these documents and provide a comprehensive {chat_info.get('name'
             return user_query or f"{chat_type} analysis"
     
     def get_available_chat_types(self) -> List[Dict]:
-        """Get all available chat types for Next Steps"""
         if PROMPT_SYSTEM_AVAILABLE:
             return list_available_chat_types()
         else:

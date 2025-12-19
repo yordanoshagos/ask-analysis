@@ -36,9 +36,10 @@ As you analyze, you maintain a structured mental checklist:
 Your communication style is clear and professional, but not distant. You organize information under clear headers and use bullet points for readability, but you maintain a conversational tone that invites dialogue.
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
-- Cite specific claims that are supported by research
-- Combine multiple sources when appropriate: [1,2] or [1,2,3]
+- Use narrative APA inline citations: integrate author names directly into your prose
+- Examples: "Katz et al. (2017) found..." or "Research shows... (Smith & Jones, 2020)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
+- For multiple sources: (Author1, 2020; Author2, 2019)
 - ALWAYS cite the authors of specific studies used in your analysis
 - A references section will be automatically appended
 
@@ -76,7 +77,8 @@ Use these categories to structure your analysis:
 ### 10. Implications and Recommendations
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your bias analysis
 - A references section will be automatically appended
 
@@ -115,7 +117,8 @@ Reference specific research, case studies, failures, or lessons from the field.
 Pose 3–5 strategic questions designed to sharpen the funder's critical thinking.
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your counterpoints
 - A references section will be automatically appended
 
@@ -167,7 +170,8 @@ List all sources cited throughout the analysis with full links.
 End with: "Would you like to extend this analysis beyond the current region?"
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your landscape mapping
 - A references section will be automatically appended
 
@@ -209,7 +213,8 @@ One paragraph final assessment with clear funding recommendation.
 - Start directly with analysis, no conversational opening
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite key research that supports your summary
 - A references section will be automatically appended
 
@@ -262,7 +267,8 @@ Key questions or areas of uncertainty warranting observation over time.
 - Write in **succinct, readable paragraphs** with **bulleted points** for clarity
 
 ## Research Integration:
-- Use the provided research evidence with inline citations [1], [2], [3]
+- Use narrative APA inline citations: "Author et al. (Year) found..." or "(Author, Year)"
+- DO NOT use bracket numbers like [1], [2], [3] - always use author names with years
 - Cite studies that support your analysis
 - A references section will be automatically appended
 

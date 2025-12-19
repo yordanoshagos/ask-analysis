@@ -32,7 +32,6 @@ except ImportError:
 try:
     from app.database import insert_rfp
     
-    # insert_proposal doesn't exist in database.py - define fallback
     def insert_proposal(*args, **kwargs):
         return None
 

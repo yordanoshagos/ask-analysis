@@ -4,7 +4,7 @@ Provides Wikipedia-style citations with automatic web search when RAG returns no
 Supports full PDF access via S3 storage
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from app.services.research import search_research_chunks_from_text
 from app.services.comparative_analysis import safe_generate
 import re
@@ -217,24 +217,20 @@ def download_pdf_with_full_metadata(pdf_url: str, max_pages: int = 5) -> Dict[st
         }
         
         with pdfplumber.open(pdf_bytes) as pdf:
-            # Extract PDF metadata (often has author)
             if pdf.metadata:
                 result['metadata'] = pdf.metadata
                 logger.info(f"PDF metadata: {pdf.metadata}")
             
-            # Extract text from first N pages
             text_parts = []
             for page_num in range(min(max_pages, len(pdf.pages))):
                 page = pdf.pages[page_num]
                 page_text = page.extract_text() or ''
                 
-                # Store first page separately for focused analysis
                 if page_num == 0:
                     result['first_page_text'] = page_text
                 
                 text_parts.append(page_text)
                 
-                # Extract images for OCR (in case it's scanned)
                 if TESSERACT_AVAILABLE and page_num == 0:
                     try:
                         images = page.images
@@ -270,17 +266,14 @@ async def extract_author_with_ai(first_page_text: str) -> Optional[str]:
     if not first_page_text or len(first_page_text) < 50:
         return None
     
-    # Check if ANTHROPIC_API_KEY is available
     api_key = os.getenv('ANTHROPIC_API_KEY')
     if not api_key:
         logger.warning("ANTHROPIC_API_KEY not set - skipping AI extraction")
         return None
     
     try:
-        # Take first 2000 chars for API efficiency
         text_sample = first_page_text[:2000]
         
-        # Create prompt for Claude
         prompt = f"""Extract the FIRST author's last name from this academic paper's first page.
 
 Rules:
@@ -296,7 +289,6 @@ First page text:
 
 FIRST AUTHOR'S LAST NAME:"""
         
-        # Call Claude API
         response = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -318,14 +310,10 @@ FIRST AUTHOR'S LAST NAME:"""
             data = response.json()
             author_name = data['content'][0]['text'].strip()
             
-            # Validate response
             if author_name and author_name.upper() != 'NONE' and len(author_name) < 50:
-                # Clean up any extra text
                 author_name = re.sub(r'[.,;:\*\'"()]', '', author_name).strip()
                 
-                # Make sure it's a valid name (letters only, possibly with dash)
                 if re.match(r'^[A-Za-z\-]+$', author_name):
-                    # Capitalize properly
                     author_name = author_name.capitalize() if author_name.islower() else author_name
                     logger.info(f"✓ AI extracted author: {author_name}")
                     return f"{author_name} et al."
@@ -358,7 +346,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
     """
     result = {'author': None, 'year': None, 'title': None}
     
-    # STRATEGY 1: PDF Metadata (most reliable)
     metadata = pdf_data.get('metadata', {})
     if metadata:
         author_fields = ['Author', 'author', 'Creator', 'creator', 'Authors', 'authors']
@@ -372,7 +359,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
                     logger.info(f"✓ Author from PDF metadata: {result['author']}")
                     break
         
-        # Check for year in metadata
         date_fields = ['CreationDate', 'creation_date', 'ModDate', 'mod_date', 'Date', 'date']
         for field in date_fields:
             if field in metadata and metadata[field]:
@@ -381,20 +367,15 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
                     result['year'] = year_match.group(1)
                     break
     
-    # STRATEGY 2: AI-powered extraction (NEW - most reliable for text)
     if not result['author']:
         first_page = pdf_data.get('first_page_text', '')
         if first_page:
-            # Try AI extraction first
             try:
                 import asyncio
-                # Check if we're already in an async context
                 try:
                     loop = asyncio.get_running_loop()
-                    # We're in async context, create task
                     ai_author = loop.run_until_complete(extract_author_with_ai(first_page))
                 except RuntimeError:
-                    # Not in async context, create new loop
                     ai_author = asyncio.run(extract_author_with_ai(first_page))
                 
                 if ai_author:
@@ -403,7 +384,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
             except Exception as e:
                 logger.warning(f"AI extraction error: {e}")
     
-    # STRATEGY 3: Regex-based extraction (fallback)
     if not result['author']:
         first_page = pdf_data.get('first_page_text', '')
         if first_page:
@@ -412,7 +392,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
                 result['author'] = author
                 logger.info(f"✓ Author from regex: {result['author']}")
     
-    # Extract year from text if not found
     text = pdf_data.get('text', '')
     if text and not result['year']:
         header = text[:2000]
@@ -422,7 +401,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
             if years:
                 result['year'] = str(max(years))
     
-    # STRATEGY 4: OCR on images (for scanned PDFs)
     if not result['author'] and TESSERACT_AVAILABLE and pdf_data.get('images'):
         logger.info("Attempting OCR on PDF images...")
         ocr_author = extract_author_from_images(pdf_data['images'])
@@ -430,7 +408,6 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
             result['author'] = ocr_author
             logger.info(f"✓ Author from OCR: {result['author']}")
     
-    # STRATEGY 5: Filename parsing (last resort)
     if not result['author'] and filename:
         filename_data = extract_author_year_from_filename(filename)
         if filename_data.get('author'):
@@ -439,17 +416,15 @@ def extract_author_with_ocr_fallback(pdf_data: Dict, filename: str) -> Dict[str,
         if filename_data.get('year') and not result['year']:
             result['year'] = filename_data['year']
     
-    # Extract title
     if filename:
         title = filename.replace('.pdf', '').replace('.json', '')
         title = re.sub(r'^paper_\d+_?', '', title)
         title = title.replace('_', ' ').strip()
         result['title'] = title[:200]
     
-    # Final defaults
     if not result['author']:
         result['author'] = 'Unknown Author'
-        logger.warning(f"❌ Could not extract author from PDF: {filename}")
+        logger.warning(f"Could not extract author from PDF: {filename}")
     if not result['year']:
         result['year'] = 'n.d.'
     
@@ -466,7 +441,6 @@ def extract_author_with_regex(first_page_text: str) -> Optional[str]:
     
     text = first_page_text[:2000]
     
-    # Common false positives to avoid
     false_positives = {
         'abstract', 'introduction', 'keywords', 'university', 'college',
         'journal', 'copyright', 'published', 'supervision', 'implementation',
@@ -478,8 +452,6 @@ def extract_author_with_regex(first_page_text: str) -> Optional[str]:
         return any(fp in name_lower for fp in false_positives)
     
     def extract_last_name(name: str) -> Optional[str]:
-        """Extract last name from full name"""
-        # Clean credentials
         name = re.sub(r',?\s*(?:Ph\.?D\.?|M\.D\.?|M\.P\.P\.?|M\.A\.?|M\.S\.?|EdD|MD|JD|Psy\.?D\.?).*$', 
                      '', name, flags=re.IGNORECASE)
         parts = name.split()
@@ -491,16 +463,14 @@ def extract_author_with_regex(first_page_text: str) -> Optional[str]:
             return f"{last_name} et al."
         return None
     
-    # Pattern 1: Multiple authors with middle initials
     pattern = r'\b([A-Z][a-z]+(?:\s+[A-Z]\.?)+\s+[A-Z][a-z]+)'
-    matches = re.findall(pattern, text[:500])  # First 500 chars most likely
+    matches = re.findall(pattern, text[:500])
     for match in matches:
         if not is_false_positive(match):
             result = extract_last_name(match)
             if result:
                 return result
     
-    # Pattern 2: Simple "FirstName LastName"
     pattern = r'\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b'
     matches = re.findall(pattern, text[:500])
     for match in matches:
@@ -513,7 +483,6 @@ def extract_author_with_regex(first_page_text: str) -> Optional[str]:
 
 
 def extract_author_from_images(images: list) -> Optional[str]:
-    """Use OCR to extract author from PDF images"""
     if not TESSERACT_AVAILABLE:
         return None
     
@@ -523,7 +492,6 @@ def extract_author_from_images(images: list) -> Optional[str]:
             ocr_text = pytesseract.image_to_string(img_gray)
             
             if ocr_text:
-                # Try AI extraction on OCR text
                 try:
                     import asyncio
                     ai_author = asyncio.run(extract_author_with_ai(ocr_text))
@@ -532,7 +500,6 @@ def extract_author_from_images(images: list) -> Optional[str]:
                 except:
                     pass
                 
-                # Fallback to regex
                 author = extract_author_with_regex(ocr_text)
                 if author:
                     return author
@@ -920,13 +887,11 @@ class CitationManager:
                 if not pdf_url and paper_id and paper_id != 'N/A':
                     pdf_url = get_pdf_url_from_paper_id(paper_id)
                 
-                # NEW: Use comprehensive extraction
                 if pdf_url:
                     logger.info(f"Extracting metadata from PDF: {pdf_url}")
                     pdf_data = download_pdf_with_full_metadata(pdf_url, max_pages=5)
                     metadata = extract_author_with_ocr_fallback(pdf_data, filename)
                 else:
-                    # Fallback to filename only
                     logger.warning(f"No PDF URL available for {paper_id}, using filename only")
                     metadata = extract_author_year_from_filename(filename)
                     if not metadata['author']:
@@ -985,7 +950,6 @@ class CitationManager:
         return citation_id
     
     def format_reference_section(self) -> str:
-        """Generate APA 7 style reference section with numbered list"""
         if not self.citations:
             return ""
         
@@ -1210,7 +1174,6 @@ async def search_rag_with_web_fallback(
     
     web_results = []
     
-    # Only perform web search if explicitly enabled
     if enable_web_fallback:
         if always_include_web:
             web_results = await search_web_for_context(user_query, top_k=5)
@@ -1443,62 +1406,485 @@ Now proceed with your analysis using the evidence provided.
     }
 
 
+def format_apa_citation_from_metadata(metadata: Dict[str, Any]) -> str:
+    full_citation = (
+        metadata.get("full_citation") or 
+        metadata.get("Full Citation") or
+        metadata.get("citation")
+    )
+    if full_citation:
+        return full_citation
+    
+    parts = []
+    
+    authors = (
+        metadata.get("authors") or 
+        metadata.get("author") or 
+        metadata.get("Author") or
+        ""
+    )
+    if authors:
+        parts.append(str(authors))
+    
+    year = (
+        metadata.get("year") or 
+        metadata.get("Year") or 
+        metadata.get("Year ") or
+        "n.d."
+    )
+    parts.append(f"({year})")
+    
+    title = (
+        metadata.get("study_title") or 
+        metadata.get("Study Title") or
+        metadata.get("title") or
+        metadata.get("filename") or
+        ""
+    )
+    if title:
+        title = title.replace(".pdf", "").replace("_", " ").strip()
+        parts.append(title)
+    
+    source = metadata.get("source") or metadata.get("journal") or ""
+    if source:
+        parts.append(source)
+    
+    return ". ".join([p for p in parts if p]) + "."
+
+MIN_RELEVANCE_SCORE = 0.65
+
+
+def check_query_relevance(
+    query_text: str,
+    candidates: List[Dict[str, Any]],
+    score_threshold: float = MIN_RELEVANCE_SCORE
+) -> Dict[str, Any]:
+    """
+    Check if retrieved candidates are semantically relevant to the query.
+    
+    This prevents the system from forcing irrelevant citations when the
+    database doesn't contain relevant data for the query topic.
+    
+    DYNAMIC DETECTION: Instead of hardcoding available domains, we extract
+    topics/titles from the actual retrieved documents to show what was found.
+    
+    Args:
+        query_text: The user's query or document content
+        candidates: Retrieved candidate documents
+        score_threshold: Minimum relevance score (0.0-1.0)
+    
+    Returns:
+        Dict with:
+            - is_relevant: bool
+            - avg_score: float
+            - max_score: float
+            - relevant_count: int
+            - detected_topics: Topics found in retrieved documents
+            - recommendation: str (explanation for user)
+    """
+    if not candidates:
+        return {
+            "is_relevant": False,
+            "avg_score": 0.0,
+            "max_score": 0.0,
+            "relevant_count": 0,
+            "total_candidates": 0,
+            "detected_topics": [],
+            "detected_titles": [],
+            "detected_meta_analyses": [],
+            "recommendation": "No documents were retrieved from the database."
+        }
+    
+    scores = []
+    for c in candidates:
+        score = (
+            c.get("rerank_score") or 
+            c.get("score") or 
+            c.get("distance") or 
+            0.0
+        )
+        if isinstance(score, (int, float)):
+            scores.append(float(score))
+    
+    if not scores:
+        scores = [0.0]
+    
+    avg_score = sum(scores) / len(scores)
+    max_score = max(scores)
+    
+    relevant_count = sum(1 for s in scores if s >= score_threshold)
+    
+    detected_topics = set()
+    detected_titles = set()
+    detected_meta_analyses = set()
+    
+    for c in candidates:
+        md = c.get("metadata", {}) if isinstance(c.get("metadata"), dict) else c
+        
+        topic = md.get("topic", "") or ""
+        if topic and len(topic) > 10:
+            detected_topics.add(topic[:80])
+        
+        study_title = md.get("study_title", "") or md.get("Study Title", "") or ""
+        if study_title and len(study_title) > 10:
+            detected_titles.add(study_title[:100])
+        
+        meta_title = md.get("meta_analysis_title", "") or ""
+        if meta_title and len(meta_title) > 10:
+            detected_meta_analyses.add(meta_title[:100])
+    
+    is_relevant = (relevant_count >= len(candidates) * 0.3) or (max_score >= 0.75)
+    
+    if is_relevant:
+        recommendation = f"Found {relevant_count} relevant documents (avg relevance: {avg_score:.2f})"
+    else:
+        found_topics = list(detected_meta_analyses)[:3] or list(detected_topics)[:3]
+        if found_topics:
+            topics_str = "; ".join(found_topics)
+            recommendation = (
+                f"The retrieved documents have low relevance to your query "
+                f"(avg score: {avg_score:.2f}). "
+                f"The search found documents about: {topics_str}. "
+                f"Consider refining your query or enabling web search."
+            )
+        else:
+            recommendation = (
+                f"The retrieved documents have low relevance to your query "
+                f"(avg score: {avg_score:.2f}, max: {max_score:.2f}). "
+                f"Consider refining your query or enabling web search."
+            )
+    
+    return {
+        "is_relevant": is_relevant,
+        "avg_score": avg_score,
+        "max_score": max_score,
+        "relevant_count": relevant_count,
+        "total_candidates": len(candidates),
+        "detected_topics": list(detected_topics)[:10],
+        "detected_titles": list(detected_titles)[:10],
+        "detected_meta_analyses": list(detected_meta_analyses)[:10],
+        "recommendation": recommendation
+    }
+
+
+def generate_no_relevant_data_response(
+    query_text: str,
+    relevance_check: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Generate a helpful response when no relevant data is found.
+    
+    Instead of forcing irrelevant citations, this tells the user:
+    1. That no relevant research was found for their topic
+    2. What topics WERE found in the search results (dynamically detected)
+    3. Suggestions for how to proceed
+    
+    Args:
+        query_text: Original query
+        relevance_check: Output from check_query_relevance()
+    
+    Returns:
+        Dict with response and metadata
+    """
+    detected_topics = relevance_check.get("detected_topics", [])
+    detected_titles = relevance_check.get("detected_titles", [])
+    detected_meta_analyses = relevance_check.get("detected_meta_analyses", [])
+    avg_score = relevance_check.get("avg_score", 0)
+    max_score = relevance_check.get("max_score", 0)
+    total_candidates = relevance_check.get("total_candidates", 0)
+    
+    response = f"""## Research Relevance Notice
+
+**The retrieved research does not appear to directly address your query.**
+
+Rather than provide potentially misleading citations, I'm letting you know what was found and offering alternatives.
+
+### Relevance Assessment
+
+| Metric | Value | Threshold |
+|--------|-------|-----------|
+| Documents Retrieved | {total_candidates} | - |
+| Average Relevance Score | {avg_score:.2f} | {MIN_RELEVANCE_SCORE} |
+| Maximum Relevance Score | {max_score:.2f} | 0.75 |
+| Status | **Below Threshold** | - |
+
+"""
+    
+    if detected_meta_analyses:
+        response += """### What the Search Found
+
+The database search returned studies primarily in these research areas:
+
+"""
+        for meta in list(detected_meta_analyses)[:5]:
+            response += f"- {meta}\n"
+        response += "\n"
+    
+    if detected_titles:
+        response += """### Sample Studies Retrieved
+
+"""
+        for title in list(detected_titles)[:3]:
+            response += f"- *{title}*\n"
+        response += "\n"
+    
+    if detected_topics:
+        response += """### Topics in Retrieved Documents
+
+"""
+        for topic in list(detected_topics)[:5]:
+            response += f"- {topic}\n"
+        response += "\n"
+    
+    response += """### Why This Matters
+
+The retrieved studies focus on different topics than your query. Citing them would be misleading because:
+- The research context wouldn't support claims about your actual topic
+- Readers might incorrectly assume the citations are relevant
+- Analysis quality depends on using appropriate sources
+
+### How to Proceed
+
+**Option 1: Enable Web Search**
+I can search the internet for relevant research on your topic. This may find studies that aren't in our curated database.
+
+**Option 2: General Analysis**
+I can analyze your document using my general knowledge without citing specific research from this database.
+
+**Option 3: Refine Your Query**
+If your document relates to the topics found above, try rephrasing your query to emphasize those connections.
+
+**Option 4: Contact Administrator**
+Request that relevant research for your topic area be added to the database.
+
+---
+
+Would you like me to proceed with one of these options?
+"""
+    
+    return {
+        "response": response,
+        "citations": [],
+        "has_research": False,
+        "num_sources": 0,
+        "raw_chunks": [],
+        "source": "none",
+        "relevance_check": relevance_check,
+        "data_available": False
+    }
+
+
+def build_numbered_ref_context(
+    candidates: List[Dict[str, Any]],
+    max_content_chars: int = 2000
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    Build numbered research context with REF ID citations.
+    
+    Format:
+    ### REF ID [1]
+    TITLE: Study Title
+    FULL CITATION: Author et al. (Year). Title. Journal.
+    LINK: http://...
+    CONTENT EXCERPTS:
+    text content here
+    
+    Args:
+        candidates: List of candidate documents
+        max_content_chars: Maximum characters for content excerpts
+    
+    Returns:
+        Tuple of (formatted_context, citations_list)
+    """
+    context_parts = []
+    citations = []
+    
+    for idx, c in enumerate(candidates, start=1):
+        if isinstance(c.get("metadata"), dict):
+            md = c.get("metadata", {})
+        else:
+            md = c
+        
+        content = (
+            md.get("chunk_text") or 
+            md.get("content") or 
+            c.get("content") or
+            md.get("text") or
+            md.get("citation_text") or
+            ""
+        )[:max_content_chars]
+        
+        title = (
+            md.get("study_title") or 
+            md.get("Study Title") or
+            c.get("study_title") or
+            md.get("filename") or
+            c.get("filename") or
+            "Untitled Document"
+        )
+        
+        citation = format_apa_citation_from_metadata({**md, **c})
+        
+        link = (
+            md.get("study_link") or 
+            md.get("gdrive_link") or
+            md.get("Link to Full Study") or
+            c.get("pdf_url") or
+            md.get("link") or
+            ""
+        )
+        
+        block = (
+            f"### SOURCE: {citation}\n"
+            f"TITLE: {title}\n"
+            f"LINK: {link}\n"
+            f"CONTENT EXCERPTS:\n{content}\n"
+        )
+        context_parts.append(block)
+        
+        citations.append({
+            "ref_id": idx,
+            "id": c.get("id") or c.get("chunk_id"),
+            "title": title,
+            "full_citation": citation,
+            "link": link,
+            "score": c.get("rerank_score") or c.get("distance") or c.get("score", 0),
+            "content_preview": content[:300],
+            "filename": md.get("filename") or c.get("filename", ""),
+            "domain": md.get("domain") or c.get("domain", ""),
+            "section": md.get("section") or c.get("section", ""),
+            "year": md.get("year") or c.get("year", "n.d."),
+            "author": md.get("authors") or md.get("author") or c.get("author", "")
+        })
+    
+    context = "\n\n".join(context_parts)
+    logger.info(f"Built numbered context with {len(citations)} REF IDs")
+    
+    return context, citations
+
+
 async def generate_from_precomputed_candidates(
     system_prompt: str,
     user_query: str,
     candidates: List[Dict[str, Any]],
-    max_tokens: int = 6000
+    max_tokens: int = 6000,
+    enforce_relevance: bool = True,
+    relevance_threshold: float = MIN_RELEVANCE_SCORE
 ) -> Dict[str, Any]:
     """
-    Generate the final response given precomputed candidate matches (no RAG search inside).
-    This will build citation metadata, format the context, call `safe_generate`, and append
-    the references section. Returns the same shape as `generate_with_rag_citations`.
+    Generate the final response given precomputed candidate matches using narrative APA format.
+    
+    This uses narrative APA inline citation style:
+    - Context shows studies with FULL CITATION including author names and years
+    - LLM is instructed to use inline citations like Author et al. (Year)
+    - References section lists all sources
+    
+    IMPORTANT: This function now includes a relevance check to prevent
+    forcing irrelevant citations when the database doesn't contain
+    relevant data for the query topic.
+    
+    Args:
+        system_prompt: Base system prompt
+        user_query: User's query
+        candidates: Precomputed candidate matches from hybrid search
+        max_tokens: Maximum tokens for response
+        enforce_relevance: If True, check relevance and refuse low-quality results
+        relevance_threshold: Minimum score for relevance (default from MIN_RELEVANCE_SCORE)
+    
+    Returns:
+        Dict with response, citations, and metadata
     """
-    logger.info("Generating from precomputed RAG candidates (no web fallback)")
+    logger.info("=" * 60)
+    logger.info("GENERATING FROM PRECOMPUTED CANDIDATES (REF ID FORMAT)")
+    logger.info("=" * 60)
 
-    from app.services.single_analysis_rag import CitationManager  # local import
-
-    citation_mgr = CitationManager()
-
-    # Deduplicate candidates by id while preserving order
     seen = set()
     unique_candidates = []
     for c in candidates:
-        cid = str(c.get('id'))
-        if cid in seen:
+        cid = str(c.get('id') or c.get('chunk_id', ''))
+        if cid in seen or not cid:
             continue
         seen.add(cid)
         unique_candidates.append(c)
+    
+    logger.info(f"Processing {len(unique_candidates)} unique candidates")
 
-    # Add citations (this may trigger metadata extraction)
-    for c in unique_candidates:
-        try:
-            await citation_mgr.add_citation(c, source_type="research")
-        except Exception as e:
-            logger.warning(f"Failed to add citation for candidate {c.get('id')}: {e}")
+    if not unique_candidates:
+        return {
+            'response': 'No relevant research found for this query.',
+            'citations': [],
+            'has_research': False,
+            'num_sources': 0,
+            'raw_chunks': [],
+            'source': 'research'
+        }
+    
+    if enforce_relevance:
+        relevance_check = check_query_relevance(
+            query_text=user_query,
+            candidates=unique_candidates,
+            score_threshold=relevance_threshold
+        )
+        
+        logger.info(f"Relevance check: is_relevant={relevance_check['is_relevant']}, "
+                   f"avg_score={relevance_check['avg_score']:.3f}, "
+                   f"max_score={relevance_check['max_score']:.3f}, "
+                   f"relevant_count={relevance_check['relevant_count']}/{relevance_check['total_candidates']}")
+        
+        if not relevance_check["is_relevant"]:
+            logger.warning(f"LOW RELEVANCE DETECTED - Retrieved documents do not match query topic")
+            logger.warning(f"Detected domains in results: {relevance_check.get('detected_domains', [])}")
+            logger.warning(f"Available domains: {relevance_check.get('available_domains', [])}")
+            
+            return generate_no_relevant_data_response(user_query, relevance_check)
 
-    # Build context similarly to search_rag_with_web_fallback
-    context_lines = ["\n## Research Evidence\n"]
-    for cit in citation_mgr.citations:
-        cid = cit['id']
-        author = cit.get('author')
-        year = cit.get('year')
-        content_preview = cit.get('content', '')[:400]
-        header = f"[{cid}"
-        if author and author != 'Unknown Author':
-            header += f", {author}"
-        if year and year != 'n.d.':
-            header += f", {year}"
-        header += "]"
+    numbered_context, citations_data = build_numbered_ref_context(unique_candidates)
 
-        context_lines.append(f"\n{header} {content_preview}{'...' if len(cit.get('content',''))>400 else ''}")
-        context_lines.append(f"    (Source: {cit.get('filename','N/A')}, Section: {cit.get('section','N/A')}, Domain: {cit.get('domain','N/A')})")
+    ref_id_instructions = """
+## CITATION FORMAT REQUIREMENTS (Narrative APA Style)
 
-    context_lines.append("\n---\n")
+The research context below provides studies with FULL CITATION information including author names and years.
 
-    enhanced_system = f"{system_prompt}\n\n" + "".join(context_lines)
+CRITICAL INSTRUCTIONS:
+1. **Data Density:** Extract specific statistics, percentages, ages, and sample sizes from the text. Do not generalize if specific numbers are available.
+2. **MANDATORY: Use APA 7 inline citation format**
+   - ONLY cite sources with author names using the format: Author, (Year)
+   - Example: Latessa et al., (2002)
+   - Multiple sources: Smith, (2020); Jones et al., (2019)
+   - Single Author: Smith, (2020)
+   - Two authors: Smith & Johnson, (2020)
+   - Multiple authors: Smith et al., (2020)
+   - **If no author name is available, do NOT include inline citation at all**
+   - Do NOT use brackets or numbers like [1] or [2, 2014]
+4. **Placement (Strict):** Citations must appear **ONLY at the very end of the sentence**, immediately before the period.
+   - CORRECT: "The treatment group showed a 12% reduction in recidivism (Miller et al., 2015)."
+   - WRONG (Mid-sentence): "The study (Miller et al., 2015) showed a reduction..."
+   - WRONG (Narrative): "Miller et al. (2015) states that the group showed..."
+   - **Correction Strategy:** If you want to say "Miller found X", rephrase it to "Research shows X (Miller, 2015)."
+5. **Citation Matching:** Ensure you are attributing information to the correct source from the context.
+6. **No Hallucinations:** If the answer is not in the context, state that you do not have enough information.
+7. **Formatting:** Use clear headings, bullet points, and bold text for key findings.
 
-    logger.info("Generating AI response from precomputed context...")
+Output Format:
+- Return a comprehensive analysis.
+- Do NOT generate a "References" section at the end (this is handled automatically).
+- Focus on the content and inline citations.
+"""
+
+    enhanced_system = f"""{system_prompt}
+
+{ref_id_instructions}
+
+## RESEARCH CONTEXT
+
+{numbered_context}
+
+---
+
+Now provide your analysis using the evidence above with narrative APA inline citations (Author, Year) integrated into your prose.
+"""
+
+    logger.info("Generating AI response with REF ID context...")
     raw_response = safe_generate(
         system_msg=enhanced_system,
         user_msg=user_query,
@@ -1516,14 +1902,26 @@ async def generate_from_precomputed_candidates(
             'source': 'research'
         }
 
-    ref_section = citation_mgr.format_reference_section()
+    ref_lines = ["\n\n## References\n"]
+    for cit in citations_data:
+        full_citation = cit.get("full_citation", "")
+        link = cit.get("link", "")
+        
+        if link and full_citation:
+            ref_lines.append(f"- {full_citation} {link}")
+        elif full_citation:
+            ref_lines.append(f"- {full_citation}")
+    
+    ref_section = "\n".join(ref_lines)
     final_response = raw_response + ref_section
+
+    logger.info(f"Response generated: {len(final_response)} chars, {len(citations_data)} citations")
 
     return {
         'response': final_response,
-        'citations': citation_mgr.get_citations_metadata(),
+        'citations': citations_data,
         'has_research': len(unique_candidates) > 0,
-        'num_sources': len(citation_mgr.citations),
+        'num_sources': len(citations_data),
         'raw_chunks': unique_candidates,
         'source': 'research'
     }
